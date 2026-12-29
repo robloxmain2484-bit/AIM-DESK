@@ -1,0 +1,412 @@
+-- aimdesk.lua
+-- client runtime only: Drawing, hookmetamethod, getgenv, gethui
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local AIM_PARTS = { "Head", "HumanoidRootPart", "Torso", "UpperTorso", "LowerTorso" }
+local SMOOTHNESS_MIN = 1
+local SMOOTHNESS_MAX = 100
+local SMOOTHNESS_DEFAULT = 25
+
+local State = getgenv().AimDesk or {}
+getgenv().AimDesk = State
+State.ESP = State.ESP == true
+State.Aimbot = State.Aimbot == true
+State.SilentAim = State.SilentAim == true
+State.AutoShoot = State.AutoShoot == true
+State.TeamCheck = State.TeamCheck == true
+State.AimHeld = false
+State.AimKey = State.AimKey or "E"
+State.FOV = State.FOV or 120
+State.Smoothness = State.Smoothness or SMOOTHNESS_DEFAULT
+State.AimPart = State.AimPart or "Head"
+State.ESPColor = State.ESPColor or Color3.fromRGB(0, 255, 140)
+
+local mouse2Held = false
+local currentTarget = nil
+local spoofHit = nil
+local spoofPart = nil
+local shooting = false
+
+local function isAlive(player)
+    if player == LocalPlayer then return false end
+    if State.TeamCheck and player.Team and player.Team == LocalPlayer.Team then return false end
+    local char = player.Character
+    if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0
+end
+
+local function getAimPart(player)
+    local char = player.Character
+    if not char then return nil end
+    return char:FindFirstChild(State.AimPart) or char:FindFirstChild("Head")
+end
+
+local function getTarget()
+    local mousePos = UserInputService:GetMouseLocation()
+    local best, bestDist = nil, State.FOV
+    for _, player in ipairs(Players:GetPlayers()) do
+        if isAlive(player) then
+            local part = getAimPart(player)
+            if part then
+                local screen, onScreen = Camera:WorldToViewportPoint(part.Position)
+                if onScreen then
+                    local dist = (Vector2.new(screen.X, screen.Y) - mousePos).Magnitude
+                    if dist <= bestDist then
+                        bestDist = dist
+                        best = { player = player, part = part }
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- panel
+
+local Window = Rayfield:CreateWindow({
+    Name = "aim desk",
+    LoadingTitle = "aim desk",
+    LoadingSubtitle = "esp / aimbot / silent aim",
+    ConfigurationSaving = {
+        Enabled = true,
+        FolderName = "AimDesk",
+        FileName = "settings"
+    },
+    KeySystem = false
+})
+
+local MainTab = Window:CreateTab("main", 4483362458)
+local VisualTab = Window:CreateTab("visuals", 4483362458)
+
+MainTab:CreateToggle({
+    Name = "esp",
+    CurrentValue = State.ESP,
+    Flag = "ESP",
+    Callback = function(v) State.ESP = v end
+})
+
+MainTab:CreateToggle({
+    Name = "aimbot (camera)",
+    CurrentValue = State.Aimbot,
+    Flag = "Aimbot",
+    Callback = function(v) State.Aimbot = v end
+})
+
+MainTab:CreateToggle({
+    Name = "silent aim (mouse hit)",
+    CurrentValue = State.SilentAim,
+    Flag = "SilentAim",
+    Callback = function(v) State.SilentAim = v end
+})
+
+MainTab:CreateToggle({
+    Name = "auto shoot",
+    CurrentValue = State.AutoShoot,
+    Flag = "AutoShoot",
+    Callback = function(v) State.AutoShoot = v end
+})
+
+MainTab:CreateToggle({
+    Name = "team check",
+    CurrentValue = State.TeamCheck,
+    Flag = "TeamCheck",
+    Callback = function(v) State.TeamCheck = v end
+})
+
+MainTab:CreateKeybind({
+    Name = "aim key (hold)",
+    CurrentKeybind = State.AimKey,
+    HoldToInteract = true,
+    Flag = "AimKey",
+    Callback = function(isHolding)
+        State.AimHeld = isHolding
+    end
+})
+
+MainTab:CreateSlider({
+    Name = "fov",
+    Range = { 20, 400 },
+    Increment = 5,
+    Suffix = "px",
+    CurrentValue = State.FOV,
+    Flag = "FOV",
+    Callback = function(v) State.FOV = v end
+})
+
+local SmoothSlider
+SmoothSlider = MainTab:CreateSlider({
+    Name = "aim smoothness (1 fast - 100 slow)",
+    Range = { SMOOTHNESS_MIN, SMOOTHNESS_MAX },
+    Increment = 1,
+    Suffix = "",
+    CurrentValue = State.Smoothness,
+    Flag = "Smoothness",
+    Callback = function(v) State.Smoothness = v end
+})
+
+MainTab:CreateInput({
+    Name = "smoothness - type a number",
+    CurrentValue = tostring(State.Smoothness),
+    PlaceholderText = "1 - 100, enter to apply",
+    RemoveTextAfterFocusLost = true,
+    Flag = "SmoothnessInput",
+    Callback = function(text)
+        local n = tonumber(text)
+        if not n then return end
+        n = math.clamp(n, SMOOTHNESS_MIN, SMOOTHNESS_MAX)
+        State.Smoothness = n
+        if SmoothSlider and SmoothSlider.Set then
+            SmoothSlider:Set(n)
+        end
+    end
+})
+
+MainTab:CreateDropdown({
+    Name = "aim part",
+    Options = AIM_PARTS,
+    CurrentOption = { State.AimPart },
+    MultipleOptions = false,
+    Flag = "AimPart",
+    Callback = function(option)
+        if type(option) == "table" then option = option[1] end
+        if option then State.AimPart = option end
+    end
+})
+
+VisualTab:CreateColorPicker({
+    Name = "esp color",
+    Color = State.ESPColor,
+    Flag = "ESPColor",
+    Callback = function(v) State.ESPColor = v end
+})
+
+-- drawings
+
+local fovCircle = Drawing.new("Circle")
+fovCircle.Thickness = 1
+fovCircle.NumSides = 64
+fovCircle.Filled = false
+fovCircle.Transparency = 0.8
+fovCircle.Visible = false
+
+local espCache = {}
+
+local function newESP(player)
+    local data = {}
+
+    data.box = Drawing.new("Square")
+    data.box.Thickness = 1
+    data.box.Filled = false
+    data.box.Visible = false
+
+    data.barBg = Drawing.new("Square")
+    data.barBg.Filled = true
+    data.barBg.Thickness = 0
+    data.barBg.Color = Color3.fromRGB(20, 20, 20)
+    data.barBg.Visible = false
+
+    data.bar = Drawing.new("Square")
+    data.bar.Filled = true
+    data.bar.Thickness = 0
+    data.bar.Visible = false
+
+    data.name = Drawing.new("Text")
+    data.name.Size = 13
+    data.name.Center = true
+    data.name.Outline = true
+    data.name.OutlineColor = Color3.fromRGB(0, 0, 0)
+    data.name.Visible = false
+
+    data.dist = Drawing.new("Text")
+    data.dist.Size = 12
+    data.dist.Center = true
+    data.dist.Outline = true
+    data.dist.OutlineColor = Color3.fromRGB(0, 0, 0)
+    data.dist.Visible = false
+
+    espCache[player] = data
+    return data
+end
+
+local function hideESP(data)
+    data.box.Visible = false
+    data.barBg.Visible = false
+    data.bar.Visible = false
+    data.name.Visible = false
+    data.dist.Visible = false
+end
+
+local function destroyESP(player)
+    local data = espCache[player]
+    if not data then return end
+    for _, obj in pairs(data) do
+        obj:Remove()
+    end
+    espCache[player] = nil
+end
+
+local function updateESP(player)
+    local data = espCache[player] or newESP(player)
+    local char = player.Character
+
+    if not State.ESP or not isAlive(player) or not char then
+        hideESP(data)
+        return
+    end
+
+    local part = getAimPart(player)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not part or not hum then
+        hideESP(data)
+        return
+    end
+
+    local screen, onScreen = Camera:WorldToViewportPoint(part.Position)
+    if not onScreen then
+        hideESP(data)
+        return
+    end
+
+    local dist = (Camera.CFrame.Position - part.Position).Magnitude
+    local height = math.clamp(1800 / math.max(dist, 1), 30, 400)
+    local width = height * 0.5
+
+    local origin = Vector2.new(screen.X, screen.Y)
+    local boxPos = origin - Vector2.new(width / 2, height * 0.4)
+    local color = State.ESPColor
+
+    data.box.Color = color
+    data.box.Position = boxPos
+    data.box.Size = Vector2.new(width, height)
+    data.box.Visible = true
+
+    local hpFrac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+
+    data.barBg.Position = Vector2.new(boxPos.X - 6, boxPos.Y)
+    data.barBg.Size = Vector2.new(3, height)
+    data.barBg.Visible = true
+
+    data.bar.Color = Color3.fromRGB(255, 70, 70):Lerp(Color3.fromRGB(70, 255, 110), hpFrac)
+    data.bar.Position = Vector2.new(boxPos.X - 6, boxPos.Y + height * (1 - hpFrac))
+    data.bar.Size = Vector2.new(3, height * hpFrac)
+    data.bar.Visible = true
+
+    data.name.Color = color
+    data.name.Text = player.Name
+    data.name.Position = Vector2.new(origin.X, boxPos.Y - 17)
+    data.name.Visible = true
+
+    data.dist.Color = color
+    data.dist.Text = string.format("%d studs", math.floor(dist))
+    data.dist.Position = Vector2.new(origin.X, boxPos.Y + height + 3)
+    data.dist.Visible = true
+end
+
+-- silent aim: swap the Mouse.Instance metatable index so Hit and Target come off the locked part
+
+local mouse = LocalPlayer:GetMouse()
+
+do
+    local oldIndex
+    local function hookIndex(self, key)
+        if self == mouse and State.SilentAim then
+            if key == "Hit" and spoofHit then
+                return spoofHit
+            elseif key == "Target" and spoofPart then
+                return spoofPart
+            end
+        end
+        return oldIndex(self, key)
+    end
+
+    if hookmetamethod then
+        oldIndex = hookmetamethod(game, "__index", hookIndex)
+    elseif getrawmetatable and setreadonly then
+        local mt = getrawmetatable(game)
+        setreadonly(mt, false)
+        oldIndex = mt.__index
+        mt.__index = hookIndex
+        setreadonly(mt, true)
+    else
+        warn("aimdesk: no metatable hook available in this executor, silent aim off")
+    end
+end
+
+local function setShooting(on)
+    if shooting == on then return end
+    shooting = on
+    if on then
+        if mouse1down then mouse1down() end
+    else
+        if mouse1up then mouse1up() end
+    end
+end
+
+-- camera priority +1 so the lerp lands after the default camera script, not before it
+
+RunService:BindToRenderStep("AimDesk", Enum.RenderPriority.Camera.Value + 1, function(dt)
+    Camera = Workspace.CurrentCamera
+    if not Camera then return end
+
+    local mousePos = UserInputService:GetMouseLocation()
+    fovCircle.Position = mousePos
+    fovCircle.Radius = State.FOV
+    fovCircle.Color = State.ESPColor
+    fovCircle.Visible = State.Aimbot or State.SilentAim
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        updateESP(player)
+    end
+
+    currentTarget = getTarget()
+    spoofHit = nil
+    spoofPart = nil
+    if State.SilentAim and currentTarget then
+        spoofHit = CFrame.new(currentTarget.part.Position)
+        spoofPart = currentTarget.part
+    end
+
+    local aiming = State.AimHeld or mouse2Held
+
+    if State.Aimbot and aiming and currentTarget then
+        local camPos = Camera.CFrame.Position
+        local look = CFrame.lookAt(camPos, currentTarget.part.Position)
+        local rate = 120 / math.max(State.Smoothness, 1)
+        local alpha = 1 - math.exp(-dt * rate)
+        Camera.CFrame = Camera.CFrame:Lerp(look, math.clamp(alpha, 0, 1))
+    end
+
+    if State.AutoShoot and State.Aimbot and aiming and currentTarget then
+        setShooting(true)
+    else
+        setShooting(false)
+    end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton2 then
+        mouse2Held = true
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton2 then
+        mouse2Held = false
+    end
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    destroyESP(player)
+end)
